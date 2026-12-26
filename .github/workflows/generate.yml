@@ -66,7 +66,9 @@ jobs:
 
       - name: Convert action MP3 output to 48 kHz stereo WAV and verify duration
         env:
-          ACTION_AUDIO: ${{ steps.ace.outputs.audio_file }}
+          # Docker action outputs /github/workspace/output.mp3 (container path).
+          # The same bind-mounted file is visible to host steps at github.workspace/output.mp3.
+          ACTION_AUDIO: ${{ github.workspace }}/output.mp3
           WAV_NAME: ${{ matrix.beat.file }}
         shell: bash
         run: |
