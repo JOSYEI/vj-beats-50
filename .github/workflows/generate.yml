@@ -1,0 +1,160 @@
+name: Generate 50 Beats
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+# Queue duplicate pushes/manual runs so temporary WAV artifacts do not stack up.
+concurrency:
+  group: vj-beats-50-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Prepare 50-beat matrix
+    runs-on: ubuntu-latest
+    outputs:
+      beats: ${{ steps.matrix.outputs.beats }}
+    steps:
+      - name: Checkout prompts
+        uses: actions/checkout@v4
+
+      - name: Validate prompts and export matrix
+        id: matrix
+        shell: bash
+        run: |
+          jq -e '(.beats | type) == "array" and (.beats | length) == 50' prompts.json >/dev/null
+          jq -e '[.beats[].seed] | unique | length == 50' prompts.json >/dev/null
+          jq -e '[.beats[].file] | unique | length == 50' prompts.json >/dev/null
+          beats="$(jq -c '.beats' prompts.json)"
+          echo "beats=$beats" >> "$GITHUB_OUTPUT"
+
+  generate:
+    name: Generate beat ${{ matrix.beat.index }}
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 50
+      matrix:
+        beat: ${{ fromJSON(needs.prepare.outputs.beats) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install FFmpeg for WAV conversion and validation
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+
+      - name: Generate instrumental with ACE-Step 1.5
+        id: ace
+        uses: audiohacking/acestep-action@main
+        with:
+          caption: ${{ matrix.beat.caption }}
+          lyrics: '[inst]'
+          duration: '150'
+          seed: ${{ matrix.beat.seed }}
+          inference_steps: '16'
+          output_path: 'output.mp3'
+
+      - name: Convert action MP3 output to 48 kHz stereo WAV and verify duration
+        env:
+          ACTION_AUDIO: ${{ steps.ace.outputs.audio_file }}
+          WAV_NAME: ${{ matrix.beat.file }}
+        shell: bash
+        run: |
+          test -s "$ACTION_AUDIO"
+          ffmpeg -hide_banner -loglevel error -y -i "$ACTION_AUDIO" \
+            -map 0:a:0 -vn -sn -dn -ar 48000 -ac 2 -c:a pcm_s16le "$WAV_NAME"
+          python - "$WAV_NAME" <<'PY'
+          import json, subprocess, sys
+          path = sys.argv[1]
+          result = subprocess.run(
+              ["ffprobe", "-v", "error", "-show_entries",
+               "format=duration,size:stream=codec_name,codec_type,sample_rate,channels",
+               "-of", "json", path],
+              check=True, capture_output=True, text=True,
+          )
+          info = json.loads(result.stdout)
+          audio = next(s for s in info["streams"] if s["codec_type"] == "audio")
+          duration = float(info["format"]["duration"])
+          assert audio["codec_name"] == "pcm_s16le", audio
+          assert audio["sample_rate"] == "48000", audio
+          assert audio["channels"] == 2, audio
+          assert 120.0 <= duration <= 180.0, f"duration {duration} s is outside 120-180 s"
+          assert int(info["format"]["size"]) > 1_000_000, info["format"]
+          print(f"Validated {path}: {duration:.3f}s, 48 kHz stereo PCM WAV, {info['format']['size']} bytes")
+          PY
+
+      - name: Upload individual WAV artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.beat.file }}
+          path: ${{ matrix.beat.file }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  bundle:
+    name: Bundle all 50 WAV files
+    needs:
+      - prepare
+      - generate
+    if: ${{ always() && needs.prepare.result == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download individual beat artifacts
+        id: download
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          pattern: beat-*.wav
+          path: beats
+          merge-multiple: true
+
+      - name: Verify all 50 WAVs and build ZIP
+        shell: bash
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          from zipfile import ZIP_STORED, ZipFile
+
+          directory = Path("beats")
+          expected = {f"beat-{index:02d}.wav" for index in range(1, 51)}
+          actual = {path.name for path in directory.glob("beat-*.wav") if path.is_file()}
+          missing = sorted(expected - actual)
+          unexpected = sorted(actual - expected)
+          if missing or unexpected:
+              print(f"Expected 50 WAVs; found {len(actual)}")
+              print(f"Missing artifacts: {missing}")
+              print(f"Unexpected artifacts: {unexpected}")
+              raise SystemExit(1)
+
+          archive = Path("vj-beats-50.zip")
+          with ZipFile(archive, "w", compression=ZIP_STORED) as output:
+              for name in sorted(expected):
+                  path = directory / name
+                  if path.stat().st_size == 0:
+                      raise SystemExit(f"Empty WAV: {name}")
+                  output.write(path, arcname=name)
+          with ZipFile(archive) as check:
+              if len(check.namelist()) != 50 or check.testzip() is not None:
+                  raise SystemExit("ZIP verification failed")
+          print(f"Created {archive} with exactly 50 validated WAV files ({archive.stat().st_size} bytes)")
+          PY
+
+      - name: Upload final ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vj-beats-50.zip
+          path: vj-beats-50.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
